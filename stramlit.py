@@ -9,6 +9,7 @@ import plotly.express as px
 from collections import Counter
 import json
 import re
+import html
 
 # Configure page
 st.set_page_config(
@@ -58,167 +59,29 @@ def get_movie_details(title, api_key):
 # Function to scrape IMDb reviews and ratings using BeautifulSoup
 @st.cache_data(ttl=1800)  # Cache for 30 minutes
 def scrape_imdb_reviews(imdb_id, max_reviews=50):
-    """Scrape IMDb reviews with improved error handling and multiple selector strategies"""
-    url = f'https://www.imdb.com/title/{imdb_id}/reviews'
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        'Accept-Language': 'en-US,en;q=0.9',
-        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
-        'Accept-Encoding': 'gzip, deflate, br',
-        'Connection': 'keep-alive',
-        'Upgrade-Insecure-Requests': '1'
-    }
-    
-    for attempt in range(3):
-        try:
-            response = requests.get(url, headers=headers, timeout=15)
-            response.raise_for_status()
-            soup = BeautifulSoup(response.text, 'html.parser')
+    """Scrape IMDb reviews using imdbinfo library to bypass AWS WAF challenges"""
+    try:
+        from imdbinfo import get_reviews
+        raw_reviews = get_reviews(imdb_id)
+        if not raw_reviews:
+            return None
+        
+        review_list = []
+        for r in raw_reviews[:max_reviews]:
+            raw_text = r.get('text') or r.get('summary') or ''
+            clean_text = BeautifulSoup(raw_text, 'html.parser').get_text(separator=' ', strip=True)
+            if not clean_text:
+                continue
+            rating = str(r.get('authorRating')) if r.get('authorRating') is not None else 'N/A'
+            review_list.append({
+                'review': clean_text,
+                'rating': rating
+            })
+        return review_list or None
+    except Exception as e:
+        st.error(f"Failed to scrape reviews: {e}")
+        return None
 
-            review_list = []
-            
-            # Strategy 1: Find review containers (lister-item)
-            review_containers = soup.find_all('div', class_='lister-item')
-            
-            if review_containers:
-                for container in review_containers[:max_reviews]:
-                    # Find review text - try multiple selectors
-                    review_text = None
-                    review_selectors = [
-                        ('div', {'class': 'text show-more__control'}),
-                        ('div', {'class': 'content'}),
-                        ('div', {'class': 'text'}),
-                        ('div', {'class': 'review-container'}),
-                        ('p', {'class': 'text'}),
-                    ]
-                    
-                    for tag, attrs in review_selectors:
-                        review_elem = container.find(tag, attrs)
-                        if review_elem:
-                            review_text = review_elem.get_text(strip=True)
-                            if review_text and len(review_text) > 20:  # Ensure meaningful content
-                                break
-                    
-                    if not review_text:
-                        # Try to find any text content in the container
-                        text_divs = container.find_all('div', class_=lambda x: x and 'text' in x.lower())
-                        for div in text_divs:
-                            text = div.get_text(strip=True)
-                            if text and len(text) > 20:
-                                review_text = text
-                                break
-                    
-                    if not review_text or len(review_text) < 20:
-                        continue
-                    
-                    # Find rating - try multiple selectors
-                    rating = 'N/A'
-                    rating_selectors = [
-                        ('span', {'class': 'rating-other-user-rating'}),
-                        ('span', {'class': 'ipl-rating-star__rating'}),
-                        ('span', {'class': 'rating'}),
-                        ('div', {'class': 'ipl-rating-star'}),
-                    ]
-                    
-                    for tag, attrs in rating_selectors:
-                        rating_elem = container.find(tag, attrs)
-                        if rating_elem:
-                            # Try to find the actual rating number
-                            rating_span = rating_elem.find('span')
-                            if rating_span:
-                                rating_text = rating_span.get_text(strip=True)
-                            else:
-                                rating_text = rating_elem.get_text(strip=True)
-                            
-                            # Extract numeric rating
-                            rating_match = re.search(r'(\d+)', rating_text)
-                            if rating_match:
-                                rating = rating_match.group(1)
-                                break
-                    
-                    review_list.append({
-                        'review': review_text,
-                        'rating': rating
-                    })
-            
-            # Strategy 2: If no containers found, try direct selectors
-            if not review_list:
-                # Try finding reviews directly
-                review_elements = soup.find_all('div', class_='text show-more__control')
-                if not review_elements:
-                    review_elements = soup.find_all('div', class_='content')
-                if not review_elements:
-                    review_elements = soup.find_all('div', class_=lambda x: x and 'text' in str(x).lower())
-                
-                # Find ratings separately
-                rating_elements = soup.find_all('span', class_='rating-other-user-rating')
-                if not rating_elements:
-                    rating_elements = soup.find_all('span', class_='ipl-rating-star__rating')
-                if not rating_elements:
-                    rating_elements = soup.find_all('span', class_=lambda x: x and 'rating' in str(x).lower())
-                
-                for i, review_elem in enumerate(review_elements[:max_reviews]):
-                    review_text = review_elem.get_text(strip=True)
-                    if not review_text or len(review_text) < 20:
-                        continue
-                    
-                    rating = 'N/A'
-                    if i < len(rating_elements):
-                        try:
-                            rating_text = rating_elements[i].get_text(strip=True)
-                            rating_match = re.search(r'(\d+)', rating_text)
-                            if rating_match:
-                                rating = rating_match.group(1)
-                        except:
-                            pass
-                    
-                    review_list.append({
-                        'review': review_text,
-                        'rating': rating
-                    })
-            
-            # Strategy 3: Try finding by data attributes or IDs
-            if not review_list:
-                # Look for any divs with review-like content
-                all_divs = soup.find_all('div')
-                for div in all_divs:
-                    text = div.get_text(strip=True)
-                    # Check if it looks like a review (has reasonable length and sentence structure)
-                    if text and 50 < len(text) < 5000 and '.' in text:
-                        # Check if it's not already in our list
-                        if not any(text[:50] in r['review'][:50] for r in review_list):
-                            review_list.append({
-                                'review': text,
-                                'rating': 'N/A'
-                            })
-                            if len(review_list) >= max_reviews:
-                                break
-            
-            if review_list:
-                return review_list[:max_reviews]
-            else:
-                # Debug: Save HTML for inspection (optional, can be removed)
-                return None
-            
-        except requests.exceptions.Timeout:
-            if attempt < 2:
-                st.warning(f'Request timeout. Retrying... ({attempt + 1}/3)')
-                time.sleep(2)
-            else:
-                st.error('Request timeout after multiple attempts')
-        except requests.exceptions.RequestException as e:
-            if attempt < 2:
-                st.warning(f'Error: {e}. Retrying... ({attempt + 1}/3)')
-                time.sleep(2)
-            else:
-                st.error(f'Failed to scrape reviews: {e}')
-        except Exception as e:
-            if attempt < 2:
-                st.warning(f'Unexpected error: {e}. Retrying... ({attempt + 1}/3)')
-                time.sleep(2)
-            else:
-                st.error(f'Unexpected error during scraping: {e}')
-    return None
 
 # Function to perform sentiment analysis on reviews using VADER
 @st.cache_data
@@ -498,7 +361,7 @@ if (analyze_button or movie_title) and api_key and movie_title:
                             <strong style="color: {sentiment_color};">{sentiment}</strong>
                             <span><b>Rating:</b> {rating_display}</span>
                         </div>
-                        <p style="margin: 0;">{score_data['review'][:500]}{'...' if len(score_data['review']) > 500 else ''}</p>
+                        <p style="margin: 0;">{html.escape(score_data['review'][:500])}{'...' if len(score_data['review']) > 500 else ''}</p>
                         <div style="margin-top: 10px; font-size: 12px; color: #666;">
                             <span>Compound: {score_data['compound']:.3f}</span> | 
                             <span>Positive: {score_data['positive']:.3f}</span> | 

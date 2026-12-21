@@ -4,3 +4,4 @@ nltk~=3.8.1
 beautifulsoup4~=4.12.3
 pandas~=2.2.0
 plotly~=5.18.0
+imdbinfo
